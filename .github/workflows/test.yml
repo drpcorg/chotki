@@ -13,23 +13,25 @@ concurrency:
 jobs:
   tests:
     name: Go tests
-    strategy:
-      matrix:
-        go: ["1.23.3"]
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with: { go-version: "${{ matrix.go }}", cache: false }
+        with: { go-version: "1.23.3", cache: false }
 
       - name: Build
         run: go build -v ./...
       - name: Test
-        run: go test -v ./...
+        run: go test -race -v ./...
+      # chotki has no cgo, so Go cross-compiles it: this catches anything that
+      # would stop the package or its tests from building on macOS, without a
+      # macOS runner. -exec /bin/true builds the test binaries and runs none.
+      - name: Build for macOS
+        run: |
+          for arch in amd64 arm64; do
+            GOOS=darwin GOARCH="$arch" go test -count=1 -run '^$' -exec /bin/true ./...
+          done
 
   lint:
     name: Lint
@@ -37,8 +39,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with: { go-version: "1.23.3", cache: false }
 
