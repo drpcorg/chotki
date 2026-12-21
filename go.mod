@@ -1,6 +1,8 @@
 module github.com/drpcorg/chotki
 
-go 1.23.3
+go 1.27.0
+
+toolchain go1.27.5
 
 require (
 	github.com/cespare/xxhash v1.1.0
