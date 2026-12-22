@@ -140,7 +140,7 @@ func (repl *REPL) CommandCheckpoint(arg *rdx.RDX) (rdx.ID, error) {
 	name := rdx.Snative(tlv)
 	parent := repl.Host.Directory()
 	path := filepath.Join(parent, name)
-	err := repl.Host.Database().Checkpoint(path)
+	err := repl.Host.Checkpoint(context.Background(), path)
 	return rdx.ID0, err
 }
 

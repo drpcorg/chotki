@@ -39,12 +39,21 @@ type Peer struct {
 	writeBatchSize *utils.AvgVal
 
 	conn                net.Conn
+	connOnce            sync.Once
+	connErr             error
 	inout               protocol.FeedDrainCloserTraced
 	incomingBuffer      atomic.Int32
 	readAccumtTimeLimit time.Duration
 	bufferMaxSize       int
 	bufferMinToProcess  int
 	writeTimeout        time.Duration
+}
+
+// closeConn closes the connection once. Closing unblocks a Read or Write
+// stuck on a dead peer at once, instead of at its deadline.
+func (p *Peer) closeConn() error {
+	p.connOnce.Do(func() { p.connErr = p.conn.Close() })
+	return p.connErr
 }
 
 func (p *Peer) getReadTimeLimit() time.Duration {
@@ -76,10 +85,30 @@ func (p *Peer) keepRead(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	readChannel := make(chan protocol.Records)
-	errChannel := make(chan error)
+	// Buffered, so the drain goroutine never blocks reporting its error and
+	// the loop below sees it via len(). A failed Drain applied nothing: the
+	// session must end, and the next one's diff sync re-delivers the batch.
+	errChannel := make(chan error, 1)
 	signal := make(chan struct{})
-	defer close(readChannel)
-	defer close(signal)
+	defer func() {
+		close(signal)
+		close(readChannel)
+		// Let the drain goroutine finish the batch it holds before cancel()
+		// runs: Drain relays to the other sessions' queues with this ctx, and
+		// a cancelled ctx latches ErrCanceledDuringDrain in those queues.
+		// If we are leaving for another reason, a pending Drain error is
+		// dropped: the session ends either way.
+		for {
+			select {
+			case _, ok := <-errChannel:
+				if !ok {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 	go func() {
 		defer close(errChannel)
 		for ctx.Err() == nil {
@@ -120,14 +149,21 @@ func (p *Peer) keepRead(ctx context.Context) error {
 				timelimit = &t
 			}
 			p.conn.SetReadDeadline(*timelimit)
-			if n, err := p.conn.Read(idle); err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) {
+			n, err := p.conn.Read(idle)
+			if n > 0 {
+				// a tls.Conn may return the last bytes together with io.EOF
+				buf.Write(idle[:n])
+			}
+			if err != nil {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
 					time.Sleep(time.Millisecond)
+				} else if errors.Is(err, io.EOF) {
+					// The peer closed its side: drain what we have and end
+					// the session, so a dead peer is noticed at once.
+					return p.flushRead(ctx, &buf, signal, readChannel, errChannel)
 				} else {
 					return err
 				}
-			} else {
-				buf.Write(idle[:n])
 			}
 		}
 		p.incomingBuffer.Store(int32(buf.Len()))
@@ -154,6 +190,33 @@ func (p *Peer) keepRead(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// flushRead hands the rest of buf to the drain goroutine after the peer
+// closed its side, and returns io.EOF. A record cut off by the close is
+// dropped.
+func (p *Peer) flushRead(ctx context.Context, buf *bytes.Buffer, signal chan<- struct{}, readChannel chan<- protocol.Records, errChannel <-chan error) error {
+	if buf.Len() == 0 {
+		return io.EOF
+	}
+	select {
+	case signal <- struct{}{}:
+	case err, ok := <-errChannel:
+		// the drain goroutine is gone (a Drain failed): nobody will ever
+		// take the signal, and the rest of buf can't be applied anyway
+		if ok && err != nil {
+			return err
+		}
+		return io.EOF
+	case <-ctx.Done():
+		return io.EOF
+	}
+	recs, err := protocol.Split(buf)
+	readChannel <- recs
+	if err != nil && !errors.Is(err, protocol.ErrIncomplete) {
+		return err
+	}
+	return io.EOF
 }
 
 func (p *Peer) GetTraceId() string {
@@ -234,36 +297,45 @@ func (p *Peer) Keep(ctx context.Context) (rerr, werr, cerr error) {
 		return nil, nil, nil
 	}
 
+	// Only the writer gets a ctx that is cancelled when the session ends:
+	// Feed may wait up to PingWait for the peer's handshake. The reader's
+	// ctx must stay alive while its last batch drains (see keepRead).
+	wctx, stopWrite := context.WithCancel(ctx)
+	defer stopWrite()
+
 	readErrCh, writeErrCh := make(chan error, 1), make(chan error, 1)
 	go func() { readErrCh <- p.keepRead(ctx) }()
-	go func() { writeErrCh <- p.keepWrite(ctx) }()
+	go func() { writeErrCh <- p.keepWrite(wctx) }()
 
 	for i := 0; i < 2; i++ {
 		select {
 		case rerr = <-readErrCh:
-			if errors.Is(rerr, net.ErrClosed) {
-				// That's ok, we probably close it ourselves.
+			if errors.Is(rerr, net.ErrClosed) || errors.Is(rerr, io.EOF) {
+				// We closed it ourselves, or the peer closed its side.
 				rerr = nil
 			}
 		case werr = <-writeErrCh:
-			// You can't close it before it's written, but you can close it before it's read.
-			// Close after the writing thread has finished, this will cancel all reading threads.
-			cerr = p.conn.Close()
+			if errors.Is(werr, net.ErrClosed) {
+				// We closed it ourselves.
+				werr = nil
+			}
 		}
-
+		// Either side ending ends the session. Close now, so the other
+		// side does not wait on a dead peer until its deadline (a stalled
+		// write waits WriteTimeout, 5 min by default).
 		p.closed.Store(true)
+		cerr = p.closeConn()
+		stopWrite()
 	}
-	p.conn = nil
 	return
 }
 
 func (p *Peer) Close() {
 	p.closed.Store(true)
+	// Close the conn before waiting: Keep's goroutines may be stuck in a
+	// Read or Write on a dead peer, and would otherwise hold Close until
+	// the write deadline.
+	p.closeConn()
 	p.wg.Wait()
-
-	if p.conn != nil {
-		p.conn.Close()
-		p.conn = nil
-	}
 	p.inout.Close()
 }

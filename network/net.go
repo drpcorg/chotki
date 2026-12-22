@@ -48,6 +48,12 @@ const (
 	MAX_RETRY_PERIOD = time.Minute
 	// MIN_RETRY_PERIOD is the minimum time to wait between connection retry attempts
 	MIN_RETRY_PERIOD = time.Second / 2
+	// MIN_HEALTHY_SESSION is how long a session must last for KeepConnecting
+	// to redial at once after it ends. A shorter one means the session is
+	// being ended right away (a deterministic drain error on either side, a
+	// bad handshake), so the redial backs off like a failed connect: every
+	// redial costs a handshake and a full diff sync.
+	MIN_HEALTHY_SESSION = 5 * time.Minute
 )
 
 // InstallCallback creates protocol handlers for new connections.
@@ -272,7 +278,7 @@ func (de *Net) Unlisten(addr string) error {
 // It implements exponential backoff retry logic and will attempt to connect to each
 // address in the list until a successful connection is established.
 func (n *Net) KeepConnecting(name string, addrs []string) {
-	connBackoff := MIN_RETRY_PERIOD
+	connBackoff, sessBackoff := MIN_RETRY_PERIOD, MIN_RETRY_PERIOD
 	for n.ctx.Err() == nil {
 		var err error
 		var conn net.Conn
@@ -298,8 +304,23 @@ func (n *Net) KeepConnecting(name string, addrs []string) {
 		n.setTCPBuffersSize(n.log.WithDefaultArgs(context.Background(), "name", name), conn)
 		n.log.Info("net: connected", "name", name)
 
+		// the dial worked: dial failures start from the minimum again
 		connBackoff = MIN_RETRY_PERIOD
+		start := time.Now()
 		n.keepPeer(name, conn)
+		lasted := time.Since(start)
+		if lasted >= MIN_HEALTHY_SESSION {
+			// a healthy session ended, e.g. the peer restarted: redial at once
+			sessBackoff = MIN_RETRY_PERIOD
+			continue
+		}
+
+		n.log.Warn("net: session ended early, backing off", "name", name, "lasted", lasted, "backoff", sessBackoff)
+		select {
+		case <-time.After(sessBackoff):
+		case <-n.ctx.Done():
+		}
+		sessBackoff = min(MAX_RETRY_PERIOD, sessBackoff*2)
 	}
 }
 

@@ -35,6 +35,10 @@ with the same bidirectional processing model.
 - Calls createConn() to create a TCP/TLS connection
 - If connection fails, it waits with exponential backoff (0.5s → 1s → 2s → ... → 60s max)
 - If connection succeeds, it calls keepPeer() to manage the connection
+- When the session ends, it redials at once if the session lasted at least
+  MIN_HEALTHY_SESSION (5 min). A shorter session backs off the same way as a
+  failed connect, so a session that keeps failing (a drain error, a bad
+  handshake) can't redial in a tight loop of full diff syncs
 
 4. keepPeer() creates a new Peer instance:
 
