@@ -13,3 +13,17 @@ updates:
         update-types:
           - "minor"
           - "patch"
+
+  # Go modules: minor and patch updates of direct dependencies come as one PR,
+  # major updates get a PR each.
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      go-modules-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
