@@ -437,3 +437,63 @@ func TestKeepEndsOnTLSClose(t *testing.T) {
 		})
 	}
 }
+
+// warnRecorder keeps the messages of Warn calls.
+type warnRecorder struct {
+	utils.Logger
+	mu    sync.Mutex
+	warns []string
+}
+
+func (w *warnRecorder) Warn(msg string, args ...any) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.warns = append(w.warns, msg)
+}
+
+// Closing the Net ends its outbound sessions; that is not a session that
+// ended early and must not log the backoff warning.
+func TestNetCloseLogsNoEarlySessionWarning(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	held := make(chan net.Conn, 4)
+	defer func() {
+		for len(held) > 0 {
+			(<-held).Close()
+		}
+	}()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			held <- c // keep the session open
+		}
+	}()
+
+	log := &warnRecorder{Logger: utils.NewDefaultLogger(slog.LevelError)}
+	installed := make(chan struct{}, 1)
+	n := NewNet(log,
+		func(name string) protocol.FeedDrainCloserTraced {
+			installed <- struct{}{}
+			return &fakeInout{feed: idleFeed}
+		},
+		func(name string, p protocol.Traced) {},
+		&NetReadBatchOpt{ReadAccumTimeLimit: 100 * time.Millisecond, BufferMaxSize: 1 << 20, BufferMinToProcess: 1 << 10},
+	)
+	require.NoError(t, n.Connect("tcp://"+l.Addr().String()))
+	select {
+	case <-installed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("never connected")
+	}
+
+	n.Close() // waits for KeepConnecting to return
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	for _, msg := range log.warns {
+		assert.NotContains(t, msg, "session ended early")
+	}
+}

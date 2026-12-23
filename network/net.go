@@ -308,6 +308,9 @@ func (n *Net) KeepConnecting(name string, addrs []string) {
 		connBackoff = MIN_RETRY_PERIOD
 		start := time.Now()
 		n.keepPeer(name, conn)
+		if n.ctx.Err() != nil {
+			return // the Net is closing: not a session that ended early
+		}
 		lasted := time.Since(start)
 		if lasted >= MIN_HEALTHY_SESSION {
 			// a healthy session ended, e.g. the peer restarted: redial at once

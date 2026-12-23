@@ -271,24 +271,16 @@ func (p *Peer) keepWrite(ctx context.Context) error {
 	return nil
 }
 
-// Keep orchestrates the full-duplex peer lifecycle with coordinated error handling.
+// Keep runs one session on the peer's conn until either side ends it.
 //
-// Concurrency Model:
-//   - Launches independent keepRead() and keepWrite() goroutines for parallel I/O
-//   - Uses buffered error channels to capture termination conditions from either path
-//   - Implements "write-first shutdown" pattern: write completion triggers connection close
+// keepRead and keepWrite run in their own goroutines. Whichever ends first
+// ends the session: Keep marks the peer closed, closes the conn, so the other
+// side's Read or Write returns at once instead of waiting for its deadline,
+// and cancels the writer's ctx. It returns once both have ended.
 //
-// Error Semantics:
-//   - rerr: read path errors (filtered to ignore expected net.ErrClosed from shutdown)
-//   - werr: write path errors (triggers immediate connection termination)
-//   - cerr: connection close errors (resource cleanup failures)
-//
-// Shutdown Sequence:
-//  1. Write goroutine completes/fails → close connection → triggers read cancellation
-//  2. Read goroutine handles net.ErrClosed gracefully as expected shutdown signal
-//  3. Both goroutines terminate → final cleanup sets conn=nil
-//
-// This ensures writes complete before reads are cancelled, maintaining protocol coherence.
+// rerr and werr are the read and write errors, without the expected ends:
+// net.ErrClosed when we closed the conn ourselves, and io.EOF when the peer
+// closed its side. cerr is the error from closing the conn.
 func (p *Peer) Keep(ctx context.Context) (rerr, werr, cerr error) {
 	p.wg.Add(2) // read & write
 	defer p.wg.Add(-2)

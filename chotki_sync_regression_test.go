@@ -343,3 +343,29 @@ func TestApplyDVMalformedInputFailsFast(t *testing.T) {
 	err = a.ApplyD(rdx.ID0, rdx.ID0, []byte{'f', 200}, batch, nil, nil)
 	require.ErrorIs(t, err, rdx.ErrBadPacket)
 }
+
+// A session can end before the peer's handshake arrives: the writer's ctx is
+// then cancelled. Feed must not go on to build a diff block (up to
+// MaxParcelSize) for a connection that is already closed.
+func TestFeedBuildsNoDiffWhenCancelledBeforeHandshake(t *testing.T) {
+	dirs, clear := testdirs(0x5e)
+	defer clear()
+	a, err := Open(dirs[0], Options{Src: 0x5e, Name: "replica A"})
+	require.NoError(t, err)
+	defer a.Close()
+	_, err = a.NewClass(context.Background(), rdx.ID0, Schema...) // something to diff
+	require.NoError(t, err)
+
+	sa := newSyncer(a, "b")
+	sa.PingWait = time.Minute
+	defer sa.Close()
+	hs, err := sa.Feed(context.Background()) // our handshake; now waiting for the peer's
+	require.NoError(t, err)
+	require.NotEmpty(t, hs)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the session ended
+	recs, err := sa.Feed(ctx)
+	require.NoError(t, err)
+	require.Empty(t, recs, "Feed built a diff for a session that ended before the peer's handshake")
+}
