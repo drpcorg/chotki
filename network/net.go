@@ -74,6 +74,7 @@ type Net struct {
 	onDestroy DestroyCallback
 
 	conns     *xsync.MapOf[string, *Peer]
+	dials     *xsync.MapOf[string, *dial]
 	listens   *xsync.MapOf[string, net.Listener]
 	ctx       context.Context
 	cancelCtx context.CancelFunc
@@ -85,6 +86,13 @@ type Net struct {
 	writeTimeout       time.Duration
 	bufferMaxSize      int
 	bufferMinToProcess int
+}
+
+// dial is the redial loop ConnectPool runs for a name.
+type dial struct {
+	peer   string // the name of its sessions in conns
+	cancel context.CancelFunc
+	done   chan struct{} // closed once the loop and its session have ended
 }
 
 type NetOpt interface {
@@ -150,6 +158,7 @@ func NewNet(log utils.Logger, install InstallCallback, destroy DestroyCallback, 
 		cancelCtx: cancel,
 		ctx:       ctx,
 		conns:     xsync.NewMapOf[string, *Peer](),
+		dials:     xsync.NewMapOf[string, *dial](),
 		listens:   xsync.NewMapOf[string, net.Listener](),
 		onInstall: install,
 		onDestroy: destroy,
@@ -190,10 +199,7 @@ func (n *Net) Close() error {
 	n.listens.Clear()
 
 	n.conns.Range(func(_ string, p *Peer) bool {
-		// sometimes it can be nil when we started connecting, but haven't connected yet
-		if p != nil {
-			p.Close()
-		}
+		p.Close()
 		return true
 	})
 	n.conns.Clear()
@@ -212,28 +218,42 @@ func (n *Net) Connect(addr string) (err error) {
 //
 // The name parameter is used to identify this connection pool in logs and callbacks.
 func (n *Net) ConnectPool(name string, addrs []string) (err error) {
-	// nil is needed so that Connect cannot be called
-	// while KeepConnecting is connects
-	if _, ok := n.conns.LoadOrStore(name, nil); ok {
+	ctx, cancel := context.WithCancel(n.ctx)
+	d := &dial{peer: fmt.Sprintf("connect:%s", name), cancel: cancel, done: make(chan struct{})}
+	// the entry stays until the loop has exited,
+	// so a name can't be reused while its old loop still runs
+	if _, ok := n.dials.LoadOrStore(name, d); ok {
+		cancel()
 		return ErrAddressDuplicated
 	}
 
 	n.wg.Add(1)
 	go func() {
-		n.KeepConnecting(fmt.Sprintf("connect:%s", name), addrs)
-		n.wg.Done()
+		defer n.wg.Done()
+		defer close(d.done)
+		defer n.dials.Delete(name)
+		n.keepConnecting(ctx, d.peer, addrs)
 	}()
 
 	return nil
 }
 
+// Disconnect stops the ConnectPool loop for name and ends its session.
+// It returns once both are gone, so name can be connected again at once.
 func (de *Net) Disconnect(name string) (err error) {
-	conn, ok := de.conns.LoadAndDelete(name)
+	d, ok := de.dials.Load(name)
 	if !ok {
 		return ErrAddressUnknown
 	}
 
-	conn.Close()
+	d.cancel()
+	// That stops the loop. The session runs on the network ctx, so end it by
+	// closing its conn, as Peer.Close does. If keepPeer stores the peer after
+	// this Load, it sees the cancelled ctx and closes the conn itself.
+	if p, ok := de.conns.Load(d.peer); ok {
+		p.closeConn()
+	}
+	<-d.done
 	return nil
 }
 
@@ -278,12 +298,17 @@ func (de *Net) Unlisten(addr string) error {
 // It implements exponential backoff retry logic and will attempt to connect to each
 // address in the list until a successful connection is established.
 func (n *Net) KeepConnecting(name string, addrs []string) {
+	n.keepConnecting(n.ctx, name, addrs)
+}
+
+// keepConnecting is KeepConnecting until ctx is done.
+func (n *Net) keepConnecting(ctx context.Context, name string, addrs []string) {
 	connBackoff, sessBackoff := MIN_RETRY_PERIOD, MIN_RETRY_PERIOD
-	for n.ctx.Err() == nil {
+	for ctx.Err() == nil {
 		var err error
 		var conn net.Conn
 		for _, addr := range addrs {
-			conn, err = n.createConn(addr)
+			conn, err = n.createConn(ctx, addr)
 			if err == nil {
 				break
 			}
@@ -294,7 +319,7 @@ func (n *Net) KeepConnecting(name string, addrs []string) {
 
 			select {
 			case <-time.After(connBackoff):
-			case <-n.ctx.Done():
+			case <-ctx.Done():
 				break
 			}
 			connBackoff = min(MAX_RETRY_PERIOD, connBackoff*2)
@@ -307,9 +332,11 @@ func (n *Net) KeepConnecting(name string, addrs []string) {
 		// the dial worked: dial failures start from the minimum again
 		connBackoff = MIN_RETRY_PERIOD
 		start := time.Now()
-		n.keepPeer(name, conn)
-		if n.ctx.Err() != nil {
-			return // the Net is closing: not a session that ended early
+		n.keepPeer(ctx, name, conn)
+		if ctx.Err() != nil {
+			// the Net is closing or Disconnect stopped this loop:
+			// not a session that ended early
+			return
 		}
 		lasted := time.Since(start)
 		if lasted >= MIN_HEALTHY_SESSION {
@@ -321,7 +348,7 @@ func (n *Net) KeepConnecting(name string, addrs []string) {
 		n.log.Warn("net: session ended early, backing off", "name", name, "lasted", lasted, "backoff", sessBackoff)
 		select {
 		case <-time.After(sessBackoff):
-		case <-n.ctx.Done():
+		case <-ctx.Done():
 		}
 		sessBackoff = min(MAX_RETRY_PERIOD, sessBackoff*2)
 	}
@@ -378,7 +405,7 @@ func (n *Net) KeepListening(addr string) {
 		n.setTCPBuffersSize(n.log.WithDefaultArgs(context.Background(), "addr", addr, "remoteAdds", remoteAddr), conn)
 		n.wg.Add(1)
 		go func() {
-			n.keepPeer(fmt.Sprintf("listen:%s:%s", uuid.Must(uuid.NewV7()).String(), remoteAddr), conn)
+			n.keepPeer(n.ctx, fmt.Sprintf("listen:%s:%s", uuid.Must(uuid.NewV7()).String(), remoteAddr), conn)
 			defer n.wg.Done()
 		}()
 	}
@@ -400,7 +427,7 @@ func (n *Net) KeepListening(addr string) {
 //   - Creates and configures Peer instances with protocol handlers
 //   - Manages peer connection lifecycle and error handling
 //   - Integrates with the protocol layer via install/destroy callbacks
-func (n *Net) keepPeer(name string, conn net.Conn) {
+func (n *Net) keepPeer(ctx context.Context, name string, conn net.Conn) {
 	peer := &Peer{
 		inout:               n.onInstall(name),
 		conn:                conn,
@@ -410,9 +437,22 @@ func (n *Net) keepPeer(name string, conn net.Conn) {
 		bufferMinToProcess:  n.bufferMinToProcess,
 		writeBatchSize:      &utils.AvgVal{},
 	}
+	// Take a wg slot before the peer can be found in conns: Peer.Close's
+	// wg.Wait must not race Keep's first wg.Add, and a Net.Close that finds
+	// the peer waits for Keep. Released before keepPeer's own peer.Close.
+	peer.wg.Add(1)
 	n.conns.Store(name, peer)
+	if ctx.Err() != nil {
+		// Disconnect looked for the peer before it was stored: end it here
+		peer.closed.Store(true)
+		peer.closeConn()
+	}
 
+	// Keep runs on the network ctx, not on ctx: cancelling ctx would cancel
+	// the ctx of a Drain in flight (see keepRead). Disconnect ends the
+	// session by closing its conn instead.
 	readErr, writeErr, closeErr := peer.Keep(n.ctx)
+	peer.wg.Done()
 	if readErr != nil {
 		n.log.Error("net: couldn't read from peer", "name", name, "err", readErr, "trace_id", peer.GetTraceId())
 	}
@@ -461,7 +501,7 @@ func (n *Net) createListener(addr string) (net.Listener, error) {
 
 // createConn creates a network connection based on the address scheme.
 // Supports TCP, TLS, and QUIC (unimplemented) protocols.
-func (n *Net) createConn(addr string) (net.Conn, error) {
+func (n *Net) createConn(ctx context.Context, addr string) (net.Conn, error) {
 	connType, address, err := parseAddr(addr)
 	if err != nil {
 		return nil, err
@@ -471,14 +511,14 @@ func (n *Net) createConn(addr string) (net.Conn, error) {
 	switch connType {
 	case TCP:
 		d := net.Dialer{Timeout: time.Minute}
-		if conn, err = d.DialContext(n.ctx, "tcp", address); err != nil {
+		if conn, err = d.DialContext(ctx, "tcp", address); err != nil {
 			return nil, err
 		}
 
 	case TLS:
 		d := tls.Dialer{Config: n.tlsConfig}
 
-		if conn, err = d.DialContext(n.ctx, "tcp", address); err != nil {
+		if conn, err = d.DialContext(ctx, "tcp", address); err != nil {
 			return nil, err
 		}
 
