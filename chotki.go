@@ -511,6 +511,23 @@ func (cho *Chotki) Counter(rid rdx.ID, offset uint64) *counters.AtomicCounter {
 	return cho.counters.Counter(rid, offset)
 }
 
+// Checkpoint writes a copy of the database to dirname, which must not exist.
+// It holds every write acknowledged before the call: pending counter
+// increments are flushed first, and the WAL is flushed and synced, since
+// writes with Sync: false may still be in Pebble's in-memory WAL block.
+// A counter batch that fails to commit is logged and stays pending, as in
+// the background cycle, so it is missing from the checkpoint.
+func (cho *Chotki) Checkpoint(ctx context.Context, dirname string) error {
+	// Close takes cho.lock, so the db can't be closed under the checkpoint
+	cho.lock.RLock()
+	defer cho.lock.RUnlock()
+	if cho.db == nil {
+		return chotki_errors.ErrClosed
+	}
+	cho.counters.Flush(ctx)
+	return cho.db.Checkpoint(dirname, pebble.WithFlushedWAL())
+}
+
 // SyncCounters forces an immediate flush+reload cycle of all counters.
 func (cho *Chotki) SyncCounters(ctx context.Context) {
 	cho.counters.Cycle(ctx)

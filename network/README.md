@@ -23,11 +23,12 @@ with the same bidirectional processing model.
 1. Connect() calls ConnectPool() with a single address
 
 - This creates a connection pool entry with the name "tcp://localhost:8080"
-- The entry is initially set to nil to prevent duplicate connections
+- The entry prevents duplicate connections: a second ConnectPool() with the same name returns ErrAddressDuplicated
 
 2. ConnectPool() spawns a goroutine running KeepConnecting()
 
-- This goroutine runs continuously until the network is closed
+- This goroutine runs until the network is closed or Disconnect(name) stops it.
+  Disconnect() returns once the session is closed and the entry is removed
 - It implements the retry logic with exponential backoff
 
 3. KeepConnecting() attempts to establish the connection:
@@ -35,6 +36,10 @@ with the same bidirectional processing model.
 - Calls createConn() to create a TCP/TLS connection
 - If connection fails, it waits with exponential backoff (0.5s → 1s → 2s → ... → 60s max)
 - If connection succeeds, it calls keepPeer() to manage the connection
+- When the session ends, it redials at once if the session lasted at least
+  MIN_HEALTHY_SESSION (5 min). A shorter session backs off the same way as a
+  failed connect, so a session that keeps failing (a drain error, a bad
+  handshake) can't redial in a tight loop of full diff syncs
 
 4. keepPeer() creates a new Peer instance:
 

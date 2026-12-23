@@ -246,11 +246,16 @@ func (m *AtomicCounterManager) Run(ctx context.Context) {
 }
 
 func (m *AtomicCounterManager) flushOnShutdown() {
+	// CommitBatch ignores cancellation internally, so Background is safe.
+	m.Flush(context.Background())
+}
+
+// Flush writes pending increments now, without the reload a cycle does.
+func (m *AtomicCounterManager) Flush(ctx context.Context) {
 	// lock order: bracket → m.mu (see cycle)
 	m.db.StartSequentialWrite()
 	defer m.db.EndSequentialWrite()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// CommitBatch ignores cancellation internally, so Background is safe.
-	m.flushLocked(context.Background(), m.snapshotLocked())
+	m.flushLocked(ctx, m.snapshotLocked())
 }
