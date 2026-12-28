@@ -314,7 +314,12 @@ func (sync *Syncer) Feed(ctx context.Context) (recs protocol.Records, err error)
 			sync.Log.ErrorCtx(sync.LogCtx(ctx), "sync: handshake took too long")
 			sync.SetFeedState(ctx, SendEOF)
 			return
-		case <-sync.WaitDrainState(ctx, SendDiff):
+		case _, ok := <-sync.WaitDrainState(ctx, SendDiff):
+			if !ok {
+				// ctx is done before the peer's handshake: the session is
+				// over, so don't build a diff block (up to MaxParcelSize)
+				return nil, nil
+			}
 		}
 		recs, err = sync.FeedBlockDiff(ctx)
 		if err == io.EOF {
